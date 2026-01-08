@@ -1,0 +1,199 @@
+import time
+import pandas as pd
+import streamlit as st
+import matplotlib.pyplot as plt
+from nsepython import nse_optionchain_scrapper
+
+st.set_page_config(page_title="Live NIFTY OI Dashboard", layout="wide")
+
+# ----------------------------
+# Controls
+# ----------------------------
+st.title("📊 Live NIFTY OI Dashboard (NSE Option Chain)")
+
+colA, colB, colC, colD = st.columns(4)
+with colA:
+    symbol = st.selectbox("Symbol", ["NIFTY", "BANKNIFTY"], index=0)
+with colB:
+    refresh_seconds = st.slider("Refresh (seconds)", 10, 120, 25, 5)
+with colC:
+    strike_window = st.slider("Strikes around ATM", 5, 40, 15, 1)
+with colD:
+    min_sleep_note = st.checkbox("Show NSE safety tips", value=True)
+
+if min_sleep_note:
+    st.info(
+        "NSE can block frequent requests. Keep refresh >= 15–20s. "
+        "Avoid running multiple dashboards at once."
+    )
+
+# ----------------------------
+# Data fetch (cache with TTL)
+# ----------------------------
+@st.cache_data(ttl=20, show_spinner=False)
+def fetch_option_chain(sym: str):
+    data = nse_optionchain_scrapper(sym)
+    return data
+
+def to_df(option_chain_json):
+    rows = option_chain_json["records"]["data"]
+    df = pd.json_normalize(rows)
+
+    # Keep the most useful columns (some may be missing in rare cases)
+    keep_cols = [
+        "strikePrice",
+        "expiryDate",
+        "CE.openInterest", "CE.changeinOpenInterest", "CE.totalTradedVolume", "CE.impliedVolatility", "CE.lastPrice",
+        "PE.openInterest", "PE.changeinOpenInterest", "PE.totalTradedVolume", "PE.impliedVolatility", "PE.lastPrice",
+    ]
+    existing = [c for c in keep_cols if c in df.columns]
+    df = df[existing].copy()
+
+    # Fill NaNs
+    for c in df.columns:
+        if c != "expiryDate":
+            df[c] = pd.to_numeric(df[c], errors="ignore")
+    df = df.sort_values("strikePrice")
+    return df
+
+def get_underlying(option_chain_json):
+    # Underlying value is usually present here
+    return float(option_chain_json["records"].get("underlyingValue", 0.0))
+
+def max_pain_estimate(df_slice):
+    # Quick max pain estimation over displayed strikes
+    # Pain = sum over strikes of (OI * intrinsic) for CE & PE (rough)
+    strikes = df_slice["strikePrice"].values
+    pain_list = []
+    for s in strikes:
+        ce_pain = ((strikes - s).clip(min=0) * df_slice.get("CE.openInterest", 0)).sum()
+        pe_pain = ((s - strikes).clip(min=0) * df_slice.get("PE.openInterest", 0)).sum()
+        pain_list.append(ce_pain + pe_pain)
+    mp_strike = strikes[pain_list.index(min(pain_list))] if len(strikes) else None
+    return mp_strike
+
+# ----------------------------
+# Load and process
+# ----------------------------
+try:
+    oc = fetch_option_chain(symbol)
+    underlying = get_underlying(oc)
+    df = to_df(oc)
+
+    # Choose nearest expiry
+    expiries = df["expiryDate"].dropna().unique().tolist() if "expiryDate" in df.columns else []
+    nearest_expiry = expiries[0] if len(expiries) else None
+
+    if nearest_expiry:
+        df_exp = df[df["expiryDate"] == nearest_expiry].copy()
+    else:
+        df_exp = df.copy()
+
+    # Find ATM strike
+    df_exp["dist"] = (df_exp["strikePrice"] - underlying).abs()
+    atm_strike = float(df_exp.sort_values("dist").iloc[0]["strikePrice"]) if len(df_exp) else None
+
+    # Slice around ATM
+    if atm_strike is not None:
+        strikes = df_exp["strikePrice"].unique()
+        strikes_sorted = sorted(strikes)
+        atm_idx = strikes_sorted.index(atm_strike) if atm_strike in strikes_sorted else len(strikes_sorted)//2
+
+        lo = max(atm_idx - strike_window, 0)
+        hi = min(atm_idx + strike_window + 1, len(strikes_sorted))
+        strike_min, strike_max = strikes_sorted[lo], strikes_sorted[hi-1]
+
+        df_view = df_exp[(df_exp["strikePrice"] >= strike_min) & (df_exp["strikePrice"] <= strike_max)].copy()
+    else:
+        df_view = df_exp.copy()
+
+    # Metrics
+    total_ce_oi = df_view.get("CE.openInterest", pd.Series([0])).fillna(0).sum()
+    total_pe_oi = df_view.get("PE.openInterest", pd.Series([0])).fillna(0).sum()
+    pcr = (total_pe_oi / total_ce_oi) if total_ce_oi else 0.0
+
+    total_ce_chg = df_view.get("CE.changeinOpenInterest", pd.Series([0])).fillna(0).sum()
+    total_pe_chg = df_view.get("PE.changeinOpenInterest", pd.Series([0])).fillna(0).sum()
+    pcr_chg = (total_pe_chg / total_ce_chg) if total_ce_chg else 0.0
+
+    # Max pain (rough)
+    mp = max_pain_estimate(df_view) if len(df_view) else None
+
+    # ----------------------------
+    # Header metrics
+    # ----------------------------
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Underlying", f"{underlying:,.2f}")
+    m2.metric("Nearest Expiry", str(nearest_expiry) if nearest_expiry else "N/A")
+    m3.metric("ATM Strike", f"{atm_strike:,.0f}" if atm_strike else "N/A")
+    m4.metric("PCR (Displayed Range)", f"{pcr:.2f}")
+    m5.metric("Max Pain (rough)", f"{mp:,.0f}" if mp else "N/A")
+
+    st.caption(f"Last update: {time.strftime('%Y-%m-%d %H:%M:%S')} | Refresh: {refresh_seconds}s")
+
+    # ----------------------------
+    # Charts
+    # ----------------------------
+    c1, c2 = st.columns(2)
+
+    # OI chart
+    with c1:
+        st.subheader("Open Interest (OI) by Strike")
+        fig = plt.figure()
+        x = df_view["strikePrice"].values
+
+        ce_oi = df_view.get("CE.openInterest", pd.Series([0]*len(df_view))).fillna(0).values
+        pe_oi = df_view.get("PE.openInterest", pd.Series([0]*len(df_view))).fillna(0).values
+
+        plt.bar(x - 10, ce_oi, width=20, label="CE OI")
+        plt.bar(x + 10, pe_oi, width=20, label="PE OI")
+        if atm_strike:
+            plt.axvline(atm_strike, linestyle="--", linewidth=1, label="ATM")
+        plt.xlabel("Strike")
+        plt.ylabel("OI")
+        plt.legend()
+        st.pyplot(fig, clear_figure=True)
+
+    # Change in OI chart
+    with c2:
+        st.subheader("Change in OI by Strike")
+        fig = plt.figure()
+        x = df_view["strikePrice"].values
+
+        ce_chg = df_view.get("CE.changeinOpenInterest", pd.Series([0]*len(df_view))).fillna(0).values
+        pe_chg = df_view.get("PE.changeinOpenInterest", pd.Series([0]*len(df_view))).fillna(0).values
+
+        plt.bar(x - 10, ce_chg, width=20, label="CE Chg OI")
+        plt.bar(x + 10, pe_chg, width=20, label="PE Chg OI")
+        if atm_strike:
+            plt.axvline(atm_strike, linestyle="--", linewidth=1, label="ATM")
+        plt.xlabel("Strike")
+        plt.ylabel("Change in OI")
+        plt.legend()
+        st.pyplot(fig, clear_figure=True)
+
+    # ----------------------------
+    # Table
+    # ----------------------------
+    st.subheader("Strike Table (Displayed Range)")
+    show_cols = ["strikePrice"]
+    for c in ["CE.openInterest", "CE.changeinOpenInterest", "CE.totalTradedVolume", "CE.impliedVolatility", "CE.lastPrice",
+              "PE.openInterest", "PE.changeinOpenInterest", "PE.totalTradedVolume", "PE.impliedVolatility", "PE.lastPrice"]:
+        if c in df_view.columns:
+            show_cols.append(c)
+
+    st.dataframe(
+        df_view[show_cols].sort_values("strikePrice"),
+        use_container_width=True,
+        hide_index=True
+    )
+
+except Exception as e:
+    st.error("Failed to fetch NSE option chain. NSE sometimes blocks requests.")
+    st.code(str(e))
+
+# ----------------------------
+# Auto refresh (safe)
+# ----------------------------
+time.sleep(refresh_seconds)
+st.rerun()
